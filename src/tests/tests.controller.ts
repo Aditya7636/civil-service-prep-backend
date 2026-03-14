@@ -1,6 +1,5 @@
-import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Req } from '@nestjs/common';
 import { TestsService } from './tests.service';
-import { AttemptResultsQueryDto } from './dto/attempt-results-query.dto';
 import { StartTestDto } from './dto/start-test.dto';
 import { SubmitTestDto } from './dto/submit-test.dto';
 
@@ -26,10 +25,9 @@ export class TestsController {
   @Get('attempts/:id/results')
   resultsByAttempt(
     @Param('id') id: string,
-    @Query() query: AttemptResultsQueryDto,
     @Req() req: { user?: { role?: string } },
   ) {
-    const isAdmin = req.user?.role === 'ADMIN' || query.admin === 'true';
+    const isAdmin = req.user?.role === 'ADMIN';
     return this.testsService.resultsByAttempt(id, isAdmin);
   }
 

@@ -13,7 +13,6 @@ export class TestAttemptsRepository {
   findById(id: string): Promise<TestAttempt | null> {
     return this.prisma.testAttempt.findFirst({
       where: { id, deletedAt: null },
-      include: { answers: true, test: true, user: true },
     });
   }
 

@@ -9,10 +9,9 @@ export class AuthService {
     };
   }
 
-  login(payload: { email: string; password: string }) {
+  login(_payload: { email: string; password: string }) {
     return {
       message: 'Login endpoint placeholder',
-      payload,
       token: 'jwt-placeholder',
     };
   }

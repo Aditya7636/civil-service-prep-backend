@@ -65,12 +65,15 @@ export class TestsService {
   }
 
   async submit(testId: string, payload: SubmitTestDto) {
-    const test = await this.testsRepository.findWithQuestionsAndBehaviours(testId);
+    const [test, attempt] = await Promise.all([
+      this.testsRepository.findWithQuestionsAndBehaviours(testId),
+      this.testAttemptsRepository.findById(payload.attemptId),
+    ]);
+
     if (!test) {
       throw new NotFoundException('Test not found');
     }
 
-    const attempt = await this.testAttemptsRepository.findById(payload.attemptId);
     if (!attempt || attempt.testId !== testId) {
       throw new NotFoundException('Attempt not found');
     }
@@ -80,10 +83,7 @@ export class TestsService {
     }
 
     if (this.isExpired(attempt.startedAt, test.timeLimit)) {
-      await this.prisma.testAttempt.update({
-        where: { id: attempt.id },
-        data: { status: 'EXPIRED', completedAt: new Date() },
-      });
+      await this.testAttemptsRepository.update(attempt.id, { status: 'EXPIRED', completedAt: new Date() });
       throw new BadRequestException('Attempt has expired');
     }
 
@@ -101,48 +101,35 @@ export class TestsService {
       { name: string; earned: number; possible: number }
     >();
 
+    // Pre-compute all scorings synchronously, then write in parallel
+    const answerUpdates = payload.answers.flatMap((answer) => {
+      const question = questionsById.get(answer.questionId);
+      if (!question) return [];
+
+      const scoring = this.computeAnswerScoring(question, answer.response);
+      scoreState.earned += scoring.awardedScore;
+      this.accumulateBehaviourTotals(behaviourTotals, scoring.behaviourContributions);
+
+      return [{
+        where: {
+          attemptId_questionId: {
+            attemptId: payload.attemptId,
+            questionId: answer.questionId,
+          },
+        },
+        data: {
+          response: answer.response ?? { value: null },
+          score: Math.round(scoring.awardedScore),
+          awardedScore: scoring.awardedScore,
+          maxScore: scoring.maxScore,
+          behaviourContributions: scoring.behaviourContributions,
+          rubricBreakdown: scoring.rubricBreakdown ?? null,
+        },
+      }];
+    });
+
     await this.prisma.$transaction(async (tx) => {
-      for (const answer of payload.answers) {
-        const question = questionsById.get(answer.questionId);
-        if (!question) {
-          continue;
-        }
-
-        const scoring = this.computeAnswerScoring(question, answer.response);
-
-        scoreState.earned += scoring.awardedScore;
-
-        for (const contribution of scoring.behaviourContributions) {
-          const entry =
-            behaviourTotals.get(contribution.behaviourId) ??
-            {
-              name: contribution.behaviour,
-              earned: 0,
-              possible: 0,
-            };
-          entry.earned += contribution.awarded;
-          entry.possible += contribution.max;
-          behaviourTotals.set(contribution.behaviourId, entry);
-        }
-
-        await tx.answer.update({
-          where: {
-            attemptId_questionId: {
-              attemptId: payload.attemptId,
-              questionId: answer.questionId,
-            },
-          },
-          data: {
-            response: answer.response ?? { value: null },
-            score: Math.round(scoring.awardedScore),
-            awardedScore: scoring.awardedScore,
-            maxScore: scoring.maxScore,
-            behaviourContributions: scoring.behaviourContributions,
-            rubricBreakdown: scoring.rubricBreakdown,
-          },
-        });
-      }
-
+      await Promise.all(answerUpdates.map((args) => tx.answer.update(args)));
       await tx.testAttempt.update({
         where: { id: payload.attemptId },
         data: {
@@ -161,7 +148,7 @@ export class TestsService {
   }
 
   async results(testId: string) {
-    const test = await this.testsRepository.findWithQuestionsAndBehaviours(testId);
+    const test = await this.testsRepository.findById(testId);
     if (!test) {
       throw new NotFoundException('Test not found');
     }
@@ -169,9 +156,9 @@ export class TestsService {
     return {
       testId,
       ...this.buildResults(
-        { earned: 0, possible: test.questions.length * SCORE_MAX },
+        { earned: 0, possible: 0 },
         new Map(),
-        test.grade?.name,
+        (test as { grade?: { name: string } | null }).grade?.name,
       ),
     };
   }
@@ -217,18 +204,7 @@ export class TestsService {
       scoreState.earned += effectiveScore;
       scoreState.possible += answer.maxScore ?? SCORE_MAX;
 
-      for (const contribution of contributions) {
-        const entry =
-          behaviourTotals.get(contribution.behaviourId) ??
-          {
-            name: contribution.behaviour,
-            earned: 0,
-            possible: 0,
-          };
-        entry.possible += contribution.max;
-        entry.earned += contribution.awarded * scoreRatio;
-        behaviourTotals.set(contribution.behaviourId, entry);
-      }
+      this.accumulateBehaviourTotals(behaviourTotals, contributions, scoreRatio);
 
       if (!includeAudit) {
         return undefined;
@@ -258,11 +234,6 @@ export class TestsService {
     };
   }
 
-  // Example query: fetch a test with ordered questions and linked behaviours.
-  getTestWithQuestionsAndBehaviours(testId: string) {
-    return this.testsRepository.findWithQuestionsAndBehaviours(testId);
-  }
-
   private shuffle<T>(items: T[]): T[] {
     const result = [...items];
     for (let i = result.length - 1; i > 0; i -= 1) {
@@ -276,6 +247,23 @@ export class TestsService {
     // The time limit is stored in minutes and enforced on the server.
     const expiresAt = startedAt.getTime() + timeLimitMinutes * 60 * 1000;
     return Date.now() > expiresAt;
+  }
+
+  private accumulateBehaviourTotals(
+    map: Map<string, { name: string; earned: number; possible: number }>,
+    contributions: Array<{ behaviourId: string; behaviour: string; awarded: number; max: number }>,
+    multiplier = 1,
+  ) {
+    for (const contribution of contributions) {
+      const entry = map.get(contribution.behaviourId) ?? {
+        name: contribution.behaviour,
+        earned: 0,
+        possible: 0,
+      };
+      entry.earned += contribution.awarded * multiplier;
+      entry.possible += contribution.max;
+      map.set(contribution.behaviourId, entry);
+    }
   }
 
   private computeAnswerScoring(
